@@ -1,0 +1,75 @@
+# Two-way sync of `main` between this repository on the NAS and GitHub, for a repository where
+# a bot or another author also commits to GitHub's main (scenario 3 candidates).
+# Never --force, never --mirror, main only (other branches, tags and releases are left alone):
+#   same SHA                  -> nothing to do
+#   GitHub is ahead of NAS    -> fast-forward NAS main to GitHub main (the bot's commits come in)
+#   NAS is ahead of GitHub    -> fast-forward GitHub main to NAS main
+#   both have new commits     -> merge GitHub main into NAS main here, push the merge to NAS, then GitHub;
+#                                a conflict fails the run (red) and changes nothing on either side
+# Needs the secret GH_SYNC_TOKEN (user or organization level, write access to the GitHub repository)
+# and a runner with label ubuntu-latest. The job token must be allowed to push to this repository.
+# GitHub's repository name is assumed to be the same as here (owner/name).
+# Do not use together with a push mirror (it would force GitHub to equal the NAS).
+name: sync-main-2way
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-main-2way
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Sync main both ways
+        env:
+          GH_SYNC_TOKEN: ${{ secrets.GH_SYNC_TOKEN }}
+          NAS_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          nas="${GITEA_INSTANCE_URL:-http://192.168.50.148:30500}"
+          nas_url="${NAS_URL:-http://x-access-token:${NAS_TOKEN}@${nas#http://}/${REPO}.git}"
+          gh_url="${GH_URL:-https://x-access-token:${GH_SYNC_TOKEN}@github.com/${REPO}.git}"
+          work=$(mktemp -d); cd "$work"; git init -q
+          git config user.name "nas-sync"; git config user.email "nas-sync@users.noreply.local"
+          for i in 1 2 3 4; do
+            nas_sha=$(git ls-remote "$nas_url" refs/heads/main | cut -f1) || nas_sha=
+            gh_sha=$(git ls-remote "$gh_url" refs/heads/main | cut -f1) || gh_sha=
+            if [ -z "$nas_sha" ] || [ -z "$gh_sha" ]; then
+              echo "attempt $i: a remote is unreachable or has no main, retrying"; sleep $((i * ${SYNC_RETRY_SLEEP:-15})); continue
+            fi
+            if [ "$nas_sha" = "$gh_sha" ]; then echo "up to date: ${nas_sha}"; exit 0; fi
+            if git fetch -q "$nas_url" "+refs/heads/main:refs/remotes/nas/main" \
+              && git fetch -q "$gh_url" "+refs/heads/main:refs/remotes/gh/main"; then
+              if git merge-base --is-ancestor nas/main gh/main; then
+                git push -q "$nas_url" "refs/remotes/gh/main:refs/heads/main" \
+                  && { echo "NAS main fast-forwarded to GitHub $(git rev-parse --short gh/main)"; exit 0; }
+              elif git merge-base --is-ancestor gh/main nas/main; then
+                git push -q "$gh_url" "refs/remotes/nas/main:refs/heads/main" \
+                  && { echo "GitHub main fast-forwarded to NAS $(git rev-parse --short nas/main)"; exit 0; }
+              else
+                git checkout -q -B merge nas/main
+                if ! git merge --no-edit -m "Merge GitHub main into NAS main (sync)" gh/main; then
+                  git merge --abort || true
+                  echo "main diverged and the merge conflicts: resolve it by hand (git pull github main, fix, push origin main)" >&2
+                  exit 1
+                fi
+                git push -q "$nas_url" "HEAD:refs/heads/main" \
+                  && git push -q "$gh_url" "HEAD:refs/heads/main" \
+                  && { echo "merged GitHub main into NAS main: $(git rev-parse --short HEAD)"; exit 0; }
+              fi
+            fi
+            echo "attempt $i failed, retrying"; sleep $((i * ${SYNC_RETRY_SLEEP:-15}))
+          done
+          echo "sync failed: a push was rejected or a remote is unreachable" >&2
+          exit 1
