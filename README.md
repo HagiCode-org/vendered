@@ -57,3 +57,7 @@ Published builds use a UTC date-based version in `YYYY.MMDD.RRRR` form, where:
 - `RRRR` is the zero-padded GitHub Actions run number
 
 For example, the first qualifying workflow run on 2026-05-05 would produce `2026.0505.0001` and tag the repository as `v2026.0505.0001`.
+
+## Maintainer checks
+
+The build, verification and release helpers are maintainer entrypoints, not end-user tools. The code-server source is a git submodule (`packages/code-server/upstream`), so clone with `git submodule update --init --recursive`. The helper scripts are plain Node ESM; run one test file at a time, for example `node --test scripts/versioning.test.mjs`. Conventions and CI details are in [AGENTS.md](./AGENTS.md).
